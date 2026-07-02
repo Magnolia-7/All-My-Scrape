@@ -1,0 +1,12 @@
+[project]
+name = "faculty-scraper"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.13"
+dependencies = [
+    "beautifulsoup4>=4.12.0",
+    "httpx>=0.28.1",
+    "lxml>=6.1.1",
+    "requests>=2.31.0",
+    "selectolax>=0.4.10",
+]

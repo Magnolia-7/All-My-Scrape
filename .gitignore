@@ -1,0 +1,31 @@
+# ========== Python ==========
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ========== virtual env ==========
+.venv/
+venv/
+
+# ========== IDE ==========
+.idea/
+.vscode/
+
+# ========== OS ==========
+.DS_Store
+
+# ========== data output ==========
+data/
+*.json
+*.csv
+*.log
+
+# ========== uv / poetry ==========
+uv.lock
+
+# ========== pytest ==========
+.pytest_cache/
+
+# ========== Jupyter ==========
+.ipynb_checkpoints/
