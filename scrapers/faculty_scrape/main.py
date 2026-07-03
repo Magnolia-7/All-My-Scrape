@@ -1,143 +1,247 @@
+import json
+import re
+import time
+from dataclasses import dataclass, asdict
+from urllib.parse import urljoin
+
 import httpx
 from selectolax.parser import HTMLParser
-from urllib.parse import urljoin
-import re
+
 
 start_url = "https://www.sc.sdu.edu.cn/szdw/sbds.htm"
 base_url = "https://faculty.sdu.edu.cn/"
-HEADERS ={
+
+HEADERS = {
     "User-Agent": "Mozilla/5.0"
 }
 
-def fetch(url):
-    """获取页面HTML"""
+
+@dataclass
+class Mentor:
+    name: str
+    title: str
+    email: str
+    profile_url: str
+    mentor_type: str = ""
+
+
+def fetch(url: str) -> str:
+    """获取页面 HTML"""
     with httpx.Client(headers=HEADERS, timeout=10, follow_redirects=True) as client:
         r = client.get(url)
         r.raise_for_status()
+
+        if not r.encoding or r.encoding.lower() == "iso-8859-1":
+            r.encoding = "utf-8"
+
         return r.text
 
+
+def clean_text(text: str) -> str:
+    """清洗文本：去掉多余空白"""
+    return re.sub(r"\s+", "", text or "")
+
+
+def is_chinese_name(text: str) -> bool:
+    """
+    判断一个字符串是否像中文姓名。
+
+    正则逻辑：
+    ^ 和 $：要求整个字符串完全匹配，不能只匹配其中一部分
+    [\\u4e00-\\u9fff·]：允许中文字符，以及少数民族姓名中可能出现的中间点 ·
+    {2,8}：姓名长度限制在 2 到 8 个字符
+    """
+    return bool(re.fullmatch(r"[\u4e00-\u9fff·]{2,8}", text or ""))
+
+
+def normalize_profile_url(href: str) -> str:
+    """把相对链接转成完整详情页链接"""
+    full_url = urljoin(base_url, href)
+
+    if not full_url.endswith((".html", ".htm", "/")):
+        full_url += "/"
+
+    return full_url
+
+
+def choose_teacher_link(td):
+    """
+    从一个 td 单元格里挑出老师姓名和主页链接。
+    """
+    anchors = []
+
+    for a in td.css("a[href]"):
+        href = a.attributes.get("href", "")
+        text = clean_text(a.text(strip=True))
+
+        if not href or not text:
+            continue
+
+        anchors.append((text, normalize_profile_url(href)))
+
+    if not anchors:
+        return None
+
+    # 最常见：<a href="...">蔡珣</a>
+    for text, url in anchors:
+        if is_chinese_name(text):
+            return text, url
+
+    # 兜底：名字被拆成多个 a，但 href 一样
+    hrefs = {url for _, url in anchors}
+    if len(hrefs) == 1:
+        name = clean_text("".join(text for text, _ in anchors))
+        if is_chinese_name(name):
+            return name, anchors[0][1]
+
+    return None
+
+
 def parse_list(html: str):
-    """解析列表页-> 提取详情页链接"""
+    """
+    解析列表页 -> 提取老师姓名、详情页链接、导师类型。
+    """
     tree = HTMLParser(html)
-    links = []
+
+    mentors = []
+    seen_urls = set()
+    mentor_type = ""
+
     content = tree.css_first("div#vsb_content")
     if content is None:
-        return links
-    a_tags = content.css('a')
-    for a in a_tags:
-        href = a.attributes.get('href')
-        if not href:
+        return mentors
+
+    for row in content.css("tr"):
+        row_text = clean_text(row.text(separator="", strip=True))
+
+        if "博士生导师" in row_text:
+            mentor_type = "博士生导师"
             continue
-        full_url = urljoin(base_url, href)
-        if not full_url.endswith((".html", ".htm", "/")):
-            full_url += "/"
-        links.append(full_url)
 
-    return list(set(links))
+        if "硕士生导师" in row_text:
+            mentor_type = "硕士生导师"
+            continue
 
-def parse_detail(detail_html: str, url: str):
-    """解析详情页"""
+        for td in row.css("td"):
+            picked = choose_teacher_link(td)
+            if picked is None:
+                continue
+
+            name, profile_url = picked
+
+            if profile_url in seen_urls:
+                continue
+
+            seen_urls.add(profile_url)
+            mentors.append(
+                Mentor(
+                    name=name,
+                    title="",
+                    email="",
+                    profile_url=profile_url,
+                    mentor_type=mentor_type,
+                )
+            )
+
+    return mentors
+
+
+def parse_detail(detail_html: str, mentor: Mentor) -> Mentor:
+    """
+    解析详情页。
+
+    姓名不从详情页猜，直接沿用列表页 mentor.name。
+    详情页只负责补充 title/email。
+    """
     tree = HTMLParser(detail_html)
-    INFO_CLASS_RE = re.compile(
-        r"(jb[_-]?xx|gr[_-]?xx|gr[_-]?jj|js[_-]?jj|ds[_-]?jj|xx[_-]?jj|"
-        r"profile|intro|resume|info|teacher|person|base)",
-        re.I
-    )
-    NAME_FROM_INTRO_RE = re.compile(
-        r"([\u4e00-\u9fa5]{2,4})\s*[，,]\s*"
-        r"(博士|硕士|教授|副教授|讲师|研究员|副研究员|博导|硕导|博士生导师|硕士生导师)"
-    )
+    page_text = tree.body.text(separator="\n", strip=True) if tree.body else tree.text(separator="\n", strip=True)
 
-    def get_info_block(tree):
-        """
-        找到最像“个人简介正文”的信息块
-        """
-        candidates = []
-        for node in tree.css("[class], [id]"):
-            cls = node.attributes.get("class", "")
-            id_ = node.attributes.get("id", "")
-            mark = f"{cls} {id_}"
-            if INFO_CLASS_RE.search(mark):
-                text = node.text(separator="\n", strip=True)
-                if len(text) < 10:
-                    continue
-                candidates.append((len(text), node))
-        if not candidates:
-            return None
-
-        # 个人简介正文通常文本最长，所以优先返回最长的信息块
-        candidates.sort(reverse=True, key=lambda x: x[0])
-        return candidates[0][1]
-
-    def safe_text(selector):
-        node = tree.css_first(selector)
-        return node.text(strip=True) if node else ""
-
-    def get_name(tree):
-        """
-        从个人简介正文开头提取姓名
-        """
-        block = get_info_block(tree)
-        if block is None:
-            return ""
-        text = block.text(separator="\n", strip=True)
-        NAME_RE = re.compile(
-            r"(?:个人简介|个人简历|教师简介|导师简介|Personal Profile|Profile)?\s*"
-            r"([\u4e00-\u9fa5]{2,4})\s*[，,]\s*"
-            r"(博士|硕士|教授|副教授|讲师|研究员|副研究员|博导|硕导|博士生导师|硕士生导师)"
+    def get_email() -> str:
+        emails = re.findall(
+            r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+            page_text,
         )
-        text = re.sub(r"\s+", "", text)
-        m = NAME_RE.search(text)
-        return m.group(1) if m else ""
+        return emails[0] if emails else ""
 
     def get_title() -> str:
-        pass
+        title_words = [
+            "教授",
+            "副教授",
+            "讲师",
+            "研究员",
+            "副研究员",
+            "助理研究员",
+            "博士生导师",
+            "硕士生导师",
+            "博导",
+            "硕导",
+        ]
 
-    def get_email():
-        emails = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", detail_html)
-        if emails:
-            data["email"] = emails[0]
+        compact_text = clean_text(page_text)
 
-    data = {
-        "name": get_name(tree),
-        "title": get_title(),
-        "email": "",
-        "profile_url": url
-    }
-    return data
+        # 优先在姓名附近找职称
+        name_pos = compact_text.find(mentor.name)
+        if name_pos != -1:
+            near_text = compact_text[name_pos:name_pos + 80]
+            found = [t for t in title_words if t in near_text]
+            if found:
+                result = []
+                for t in found:
+                    if t not in result:
+                        result.append(t)
+                return "，".join(result)
+
+        # 兜底：找“职称：教授”这种格式
+        m = re.search(r"(?:职称|专业技术职务)[:：]?\s*([\u4e00-\u9fff]{2,8})", page_text)
+        if m:
+            return clean_text(m.group(1))
+
+        return ""
+
+    mentor.email = get_email()
+    mentor.title = get_title()
+    return mentor
+
 
 def main():
     print("Fetching list page...")
     html = fetch(start_url)
-    print("Parsing list page")
-    links = parse_list(html)
-    print(f"Found {len(links)} profiles")
+
+    print("Parsing list page...")
+    mentors = parse_list(html)
+    print(f"Found {len(mentors)} profiles")
 
     results = []
-    for i, url in enumerate(links):
-        print(f"[{i + 1}/{len(links)}] {url}")
+
+    for i, mentor in enumerate(mentors, start=1):
+        print(f"[{i}/{len(mentors)}] {mentor.name} {mentor.profile_url}")
+
         try:
-            detail_html = fetch(url)
-            data = parse_detail(detail_html, url)
-            results.append(data)
+            detail_html = fetch(mentor.profile_url)
+            mentor = parse_detail(detail_html, mentor)
+            results.append(asdict(mentor))
+            time.sleep(0.2)
+
         except httpx.HTTPStatusError as e:
-            # 404、301、403 这类状态码错误
-            print(f"⚠️ 状态码异常 {e.response.status_code}，跳过 {url}")
-            continue
-        except httpx.TransportError as e:
-            # 超时、连接失败、网络不通
-            print(f"⚠️ 网络请求失败，跳过 {url}，错误：{str(e)}")
-            continue
-        except Exception as e:
-            # 兜底捕获其余未知错误，防止程序整体崩溃
-            print(f"⚠️ 未知异常，跳过 {url}，错误：{str(e)}")
+            print(f"⚠️ 状态码异常 {e.response.status_code}，跳过 {mentor.profile_url}")
+            results.append(asdict(mentor))
             continue
 
-    import json
-    with open("teacher.json", "w", encoding='utf-8') as f:
+        except httpx.TransportError as e:
+            print(f"⚠️ 网络请求失败，跳过 {mentor.profile_url}，错误：{str(e)}")
+            results.append(asdict(mentor))
+            continue
+
+        except Exception as e:
+            print(f"⚠️ 未知异常，跳过 {mentor.profile_url}，错误：{str(e)}")
+            results.append(asdict(mentor))
+            continue
+
+    with open("../../data/teachers.json", "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
 
     print("Done -> teachers.json")
+
 
 if __name__ == "__main__":
     main()
