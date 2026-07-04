@@ -149,9 +149,7 @@ def parse_list(html: str):
 def parse_detail(detail_html: str, mentor: Mentor) -> Mentor:
     """
     解析详情页。
-
-    姓名不从详情页猜，直接沿用列表页 mentor.name。
-    详情页只负责补充 title/email。
+    返回处理后的单个Mentor的数据
     """
     tree = HTMLParser(detail_html)
     page_text = tree.body.text(separator="\n", strip=True) if tree.body else tree.text(separator="\n", strip=True)
@@ -175,28 +173,25 @@ def parse_detail(detail_html: str, mentor: Mentor) -> Mentor:
             "硕士生导师",
             "博导",
             "硕导",
+            "professor"
         ]
 
         compact_text = clean_text(page_text)
 
         # 优先在姓名附近找职称
-        name_pos = compact_text.find(mentor.name)
-        if name_pos != -1:
-            near_text = compact_text[name_pos:name_pos + 80]
-            found = [t for t in title_words if t in near_text]
-            if found:
-                result = []
-                for t in found:
-                    if t not in result:
-                        result.append(t)
-                return "，".join(result)
+        name_positions = [m.start() for m in re.finditer(re.escape(mentor.name), compact_text)]
+        found_titles = []
 
-        # 兜底：找“职称：教授”这种格式
-        m = re.search(r"(?:职称|专业技术职务)[:：]?\s*([\u4e00-\u9fff]{2,8})", page_text)
-        if m:
-            return clean_text(m.group(1))
+        for pos in name_positions:
+            near_text = compact_text[pos:pos + 80]
+            for t in title_words:
+                if t in near_text and t not in found_titles:
+                    found_titles.append(t)
+        if found_titles:
+            return "，".join(found_titles)
 
         return ""
+
 
     mentor.email = get_email()
     mentor.title = get_title()
@@ -220,7 +215,7 @@ def main():
             detail_html = fetch(mentor.profile_url)
             mentor = parse_detail(detail_html, mentor)
             results.append(asdict(mentor))
-            time.sleep(0.2)
+            time.sleep(0.1)
 
         except httpx.HTTPStatusError as e:
             print(f"⚠️ 状态码异常 {e.response.status_code}，跳过 {mentor.profile_url}")
